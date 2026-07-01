@@ -1,0 +1,60 @@
+---
+# fusion_rebalance_rulebook.yml
+#
+# Consumes hot-spot events from fusion_performance_watch.py and triggers a
+# workload rebalance -- throttled per array so a persistently hot array
+# doesn't fire a job every poll cycle.
+#
+# NOTE (corrected against the Fusion MCP Server user guide + Fusion eng):
+#   * Source connects to Fusion MCP over STDIO (binary + auth-config).
+#   * The performance watcher only sees arrays configured DIRECTLY in
+#     auth-config.json -- performance data does not use fleet remote
+#     execution -- so this loop's visibility is the configured subset,
+#     not the whole fleet. Size the direct-token set accordingly.
+#   * The rebalance action itself remains the unverified gap called out in
+#     the blog post: there is no non-disruptive workload-move exposed as a
+#     callable Ansible module or as a Fusion MCP write tool today (the MCP
+#     write tools are create_placement_recommendation / presets_create /
+#     presets_update / workloads_deploy -- none of which move a live
+#     workload). Until a public trigger exists, the honest form of the
+#     job template below is "detect and alert a human", not "auto-move".
+
+- name: Everpure Fusion performance rebalance
+  hosts: all
+
+  sources:
+    - fusion_performance_watch.main:
+        server_command: "{{ FUSION_MCP_BINARY }}"
+        auth_config: "{{ FUSION_MCP_AUTH_CONFIG }}"
+        poll_interval: 60
+        latency_threshold_ms: 5.0
+        consecutive_breaches_required: 3
+        hot_utilization_threshold_pct: 75
+
+  rules:
+
+    - name: Log poll errors without acting
+      condition: event.fusion_poll_error is defined
+      action:
+        debug:
+          msg: "Fusion MCP poll failed: {{ event.fusion_poll_error.error }}"
+
+    - name: Rebalance hot volume, throttled per array
+      condition: event.fusion_perf_hotspot is defined
+      action:
+        throttle:
+          group_by_attributes:
+            - event.fusion_perf_hotspot.array
+          once_within: 1800  # 30 minute cooldown per array
+          actions:
+            - run_job_template:
+                # Until a public rebalance trigger exists, point this at a
+                # notify/alert template rather than an auto-move template.
+                name: "Fusion - Rebalance Alert"
+                organization: "Storage Platform"
+                job_args:
+                  extra_vars:
+                    source_array: "{{ event.fusion_perf_hotspot.array }}"
+                    hot_volume: "{{ event.fusion_perf_hotspot.volume }}"
+                    observed_latency_ms: "{{ event.fusion_perf_hotspot.latency_ms }}"
+                    array_utilization_pct: "{{ event.fusion_perf_hotspot.array_utilization_pct }}"
