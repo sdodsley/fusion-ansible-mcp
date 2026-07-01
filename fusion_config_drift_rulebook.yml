@@ -1,0 +1,91 @@
+---
+# fusion_config_drift_rulebook.yml
+#
+# Consumes drift events from fusion_config_drift.py and routes them to
+# Ansible Automation Platform job templates. NTP/DNS/LDAP drift is
+# auto-remediated (low-risk, idempotent config pushes). SafeMode drift
+# is notify-only by design -- that setting exists to prevent
+# unauthorized changes, so it should never be auto-corrected.
+#
+# NOTE (corrected against the Fusion MCP Server user guide):
+#   * The source connects to Fusion MCP over STDIO by launching the
+#     server binary with an auth-config, NOT via a URL + bearer token.
+#   * The server already ships a read-only 'config' prompt + fetch_tool
+#     for cross-array configuration audit. This rulebook is the
+#     autonomous-trigger version of that idea; if you only want on-demand
+#     audit, prefer the built-in prompt over standing up this loop.
+#   * Remediation still happens through the everpure.flasharray Ansible
+#     collection using its Fusion `context` addressing, not through the
+#     MCP server (whose write tools cover presets/workloads, not NTP/DNS).
+
+- name: Everpure Fusion config drift remediation
+  hosts: all
+
+  sources:
+    - fusion_config_drift.main:
+        server_command: "{{ FUSION_MCP_BINARY }}"
+        auth_config: "{{ FUSION_MCP_AUTH_CONFIG }}"
+        poll_interval: 120
+        fields:
+          - ntp_servers
+          - dns_servers
+          - ldap_host
+          - safemode
+        baseline:
+          ntp_servers:
+            - "10.10.0.1"
+            - "10.10.0.2"
+          dns_servers:
+            - "10.10.0.53"
+          ldap_host: "ldap.corp.everpuredata.com"
+          safemode: "enabled"
+
+  rules:
+
+    - name: Log poll errors without acting
+      condition: event.fusion_poll_error is defined
+      action:
+        debug:
+          msg: "Fusion MCP poll failed: {{ event.fusion_poll_error.error }}"
+
+    - name: Auto-remediate NTP or DNS drift
+      condition: >
+        event.fusion_drift is defined and
+        event.fusion_drift.field in ["ntp_servers", "dns_servers"]
+      action:
+        run_job_template:
+          name: "Fusion - Reapply NTP DNS Baseline"
+          organization: "Storage Platform"
+          job_args:
+            extra_vars:
+              target_array: "{{ event.fusion_drift.array }}"
+              drifted_field: "{{ event.fusion_drift.field }}"
+              expected_value: "{{ event.fusion_drift.expected }}"
+
+    - name: Auto-remediate LDAP drift
+      condition: >
+        event.fusion_drift is defined and
+        event.fusion_drift.field == "ldap_host"
+      action:
+        run_job_template:
+          name: "Fusion - Reapply LDAP Baseline"
+          organization: "Storage Platform"
+          job_args:
+            extra_vars:
+              target_array: "{{ event.fusion_drift.array }}"
+              expected_value: "{{ event.fusion_drift.expected }}"
+
+    - name: SafeMode drift - notify only, no auto-remediation
+      condition: >
+        event.fusion_drift is defined and
+        event.fusion_drift.field == "safemode"
+      action:
+        run_job_template:
+          name: "Notify - SafeMode Drift Alert"
+          organization: "Storage Platform"
+          job_args:
+            extra_vars:
+              target_array: "{{ event.fusion_drift.array }}"
+              actual_value: "{{ event.fusion_drift.actual }}"
+              expected_value: "{{ event.fusion_drift.expected }}"
+              severity: "high"
