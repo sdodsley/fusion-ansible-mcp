@@ -147,4 +147,4 @@ break because X" feedback is the most useful kind.
 
 ## License
 
-_No license specified yet — add one before treating any of this as reusable._
+Apache 2.0
